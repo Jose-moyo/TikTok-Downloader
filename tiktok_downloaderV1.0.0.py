@@ -1,4 +1,4 @@
-import re
+﻿import re
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 import threading
@@ -54,9 +54,19 @@ def resource_path(relative_path):
         base_path = os.path.abspath(".")
     return os.path.join(base_path, relative_path)
 
+def sanitize_filename(name, max_length=80):
+    """Nettoie le nom de fichier pour être compatible avec Windows/Linux/macOS"""
+    if not name:
+        return "tiktok_media"
+    cleaned = re.sub(r'[\\/*?:"<>|]', "_", name).strip()
+    cleaned = re.sub(r"\s+", " ", cleaned)
+    return cleaned[:max_length].strip() or "tiktok_media"
+
 # ── Configuration ──────────────────────────────────────────────────────────────
 HISTORY_FILE    = "history.json"
 SETTINGS_FILE   = "settings.json"
+SLIDESHOW_FILE  = "slideshow_history.json"
+FAILED_FILE     = "failed_history.json"
 
 # URL de votre webhook Vercel
 VERCEL_API_URL  = "https://tiktok-bot-webhook.vercel.app"
@@ -314,10 +324,23 @@ class TikTokDownloader(tk.Tk):
 
     # ── Vérification dépendances ─────────────────────────────────────────────
     def _check_deps(self):
+        """Vérifie yt-dlp et le met à jour automatiquement si version > 30 jours"""
         try:
-            subprocess.run(["yt-dlp", "--version"], capture_output=True, check=True)
-            self._log("✅ yt-dlp prêt.", "ok")
-        except:
+            result = subprocess.run([sys.executable, "-m", "yt_dlp", "--version"], capture_output=True, text=True, check=True)
+            version_str = result.stdout.strip()  # ex: 2026.08.19
+            self._log(f"✅ yt-dlp détecté : {version_str}", "ok")
+            # Vérifier si la version est trop ancienne (> 30 jours)
+            try:
+                from datetime import datetime as _dt
+                parts = version_str.split(".")
+                ver_date = _dt(int(parts[0]), int(parts[1]), int(parts[2]))
+                age_days = (_dt.now() - ver_date).days
+                if age_days > 30:
+                    self._log(f"🔄 yt-dlp a {age_days} jours — mise à jour automatique...", "warn")
+                    threading.Thread(target=self._update_ytdlp, daemon=True).start()
+            except Exception:
+                pass  # Si on ne peut pas parser la version, on continue
+        except Exception:
             self._log("⚠️ yt-dlp introuvable — installation en cours...", "warn")
             threading.Thread(target=self._install_ytdlp, daemon=True).start()
 
@@ -327,6 +350,16 @@ class TikTokDownloader(tk.Tk):
             self._log("✅ yt-dlp installé avec succès !", "ok")
         except Exception as e:
             self._log(f"❌ Erreur installation yt-dlp : {e}", "error")
+
+    def _update_ytdlp(self):
+        """Met à jour yt-dlp vers la dernière version disponible"""
+        try:
+            subprocess.run([sys.executable, "-m", "pip", "install", "--upgrade", "yt-dlp"], check=True, capture_output=True)
+            result = subprocess.run([sys.executable, "-m", "yt_dlp", "--version"], capture_output=True, text=True)
+            new_ver = result.stdout.strip()
+            self._log(f"✅ yt-dlp mis à jour → {new_ver}", "ok")
+        except Exception as e:
+            self._log(f"⚠️ Mise à jour yt-dlp échouée : {e}", "warn")
 
     # ── Interface graphique ──────────────────────────────────────────────────
     def _build_ui(self):
@@ -569,7 +602,7 @@ class TikTokDownloader(tk.Tk):
             self.download_queue.put((url, None, None, None, is_audio))
         self._log(f"📥 {len(items)} élément(s) TikTok ajouté(s) à la file d'attente.", "ok")
 
-    # ── Traitement d'un téléchargement (Feature 4 : Support MP3 & MP4) ────
+    # ── Traitement d'un téléchargement (Support MP3, MP4 HD & Diaporamas) ────
     def _process_download(self, url, chat_id, msg_id=None, link_id=None, is_audio_requested=False):
         # Vérification doublon
         if self.skip_dupes.get() and self._is_downloaded(url):
@@ -592,12 +625,82 @@ class TikTokDownloader(tk.Tk):
         type_str = "🎵 Audio MP3" if download_audio else "🎥 Vidéo MP4"
         self._log(f"🔍 Analyse ({type_str}) : {url[:50]}...", "info")
 
+        # ── Moteur Principal : API Haute Vitesse (Direct MP4 HD / MP3 / Images) ──
+        try:
+            req = urllib.request.Request(
+                "https://www.tikwm.com/api/",
+                data=json.dumps({"url": url}).encode("utf-8"),
+                headers={"Content-Type": "application/json", "User-Agent": "Mozilla/5.0"}
+            )
+            with urllib.request.urlopen(req, timeout=15) as res:
+                api_data = json.loads(res.read().decode("utf-8"))
+
+            if api_data.get("code") == 0 and "data" in api_data:
+                d = api_data["data"]
+                raw_title = d.get("title") or d.get("id") or ("TikTok Audio" if download_audio else "TikTok Video")
+                clean_title = sanitize_filename(raw_title)
+                video_description = d.get("title") or ""
+                thumbnail_url = d.get("cover")
+                images = d.get("images") or []
+
+                # Cas diaporama de photos (si vidéo demandée)
+                if images and not download_audio:
+                    self._log(f"📸 Diaporama détecté ({len(images)} images) : {url[:50]}...", "warn")
+                    slide_dir = os.path.join(out_dir, f"{clean_title}_images")
+                    os.makedirs(slide_dir, exist_ok=True)
+                    saved_count = 0
+                    for idx, img_url in enumerate(images, 1):
+                        try:
+                            img_path = os.path.join(slide_dir, f"image_{idx:02d}.jpg")
+                            r_img = urllib.request.Request(img_url, headers={"User-Agent": "Mozilla/5.0"})
+                            with urllib.request.urlopen(r_img, timeout=15) as r, open(img_path, "wb") as f:
+                                f.write(r.read())
+                            saved_count += 1
+                        except Exception:
+                            pass
+                    
+                    self._log(f"✅ Diaporama téléchargé : {saved_count}/{len(images)} images dans '{os.path.basename(slide_dir)}'", "ok")
+                    self._save_download(url)
+                    self._handle_slideshow(url, chat_id, msg_id, link_id, count=len(images))
+                    return
+
+                # Téléchargement Vidéo HD ou Audio MP3
+                media_url = (d.get("music") or d.get("play")) if download_audio else (d.get("play") or d.get("wmplay"))
+                if media_url:
+                    ext = ".mp3" if download_audio else ".mp4"
+                    dest_file = os.path.join(out_dir, f"{clean_title}{ext}")
+                    
+                    self._log(f"⬇️  Téléchargement {type_str} : {raw_title[:45]}...", "info")
+                    r_media = urllib.request.Request(media_url, headers={"User-Agent": "Mozilla/5.0"})
+                    with urllib.request.urlopen(r_media, timeout=30) as r, open(dest_file, "wb") as f:
+                        while True:
+                            chunk = r.read(64 * 1024)
+                            if not chunk:
+                                break
+                            f.write(chunk)
+
+                    self._log(f"✅ {type_str} Téléchargé : {os.path.basename(dest_file)}", "ok")
+                    self._save_download(url)
+
+                    if link_id:
+                        self._mark_done_on_vercel(link_id)
+
+                    if chat_id and self.auto_reply.get():
+                        self._send_success_notification(
+                            chat_id, url, raw_title, video_description,
+                            os.path.basename(dest_file), thumbnail_url, msg_id, is_audio=download_audio
+                        )
+                    return
+        except Exception as e:
+            self._log(f"ℹ️ API directe : basculement vers moteur yt-dlp ({e})", "warn")
+
+        # ── Moteur de Secours : yt-dlp ──
         video_title       = "TikTok " + ("Audio" if download_audio else "Vidéo")
         video_description = ""
         thumbnail_url     = None
 
         try:
-            info_cmd = ["yt-dlp", "--dump-json", "--no-warnings", url]
+            info_cmd = [sys.executable, "-m", "yt_dlp", "--dump-json", "--no-warnings", url]
             info_res = subprocess.run(info_cmd, capture_output=True, text=True, timeout=30)
 
             # Détection de diaporama (uniquement pour la vidéo)
@@ -624,14 +727,14 @@ class TikTokDownloader(tk.Tk):
                     thumbnail_url     = metadata.get("thumbnail")
                     break
         except Exception as e:
-            self._log(f"⚠️ Analyse partielle : {e}", "warn")
+            self._log(f"⚠️ Analyse yt-dlp partielle : {e}", "warn")
 
-        # Téléchargement
+        # Téléchargement via yt-dlp
         self._log(f"⬇️  Téléchargement {type_str} : {url[:50]}...", "info")
         
         if download_audio:
             cmd = [
-                "yt-dlp",
+                sys.executable, "-m", "yt_dlp",
                 "-o", os.path.join(out_dir, "%(title)s.%(ext)s"),
                 "-x",
                 "--audio-format", "mp3",
@@ -641,17 +744,33 @@ class TikTokDownloader(tk.Tk):
             ]
         else:
             cmd = [
-                "yt-dlp",
+                sys.executable, "-m", "yt_dlp",
                 "-o", os.path.join(out_dir, "%(title)s.%(ext)s"),
                 "-f", "b",
                 "--no-playlist",
                 url
             ]
 
+        # Tentative normale avec yt-dlp
         result = subprocess.run(cmd, capture_output=True, text=True)
 
+        # Tentative avec cookies si nécessaire
+        if result.returncode != 0 and ("rehydration" in result.stderr or "login" in result.stderr.lower() or "Unable to extract" in result.stderr):
+            self._log("🍪 Réessai avec cookies navigateur...", "warn")
+            for browser in ["chrome", "firefox", "edge"]:
+                try:
+                    cmd_cookie = cmd.copy()
+                    cmd_cookie.insert(-1, "--cookies-from-browser")
+                    cmd_cookie.insert(-1, browser)
+                    result = subprocess.run(cmd_cookie, capture_output=True, text=True)
+                    if result.returncode == 0:
+                        self._log(f"✅ Réessai réussi avec cookies {browser} !", "ok")
+                        break
+                except Exception:
+                    continue
+
         if result.returncode == 0:
-            downloaded_file = video_title + (".mp3" if download_audio else ".mp4")
+            downloaded_file = sanitize_filename(video_title) + (".mp3" if download_audio else ".mp4")
             for line in result.stdout.splitlines():
                 line = line.strip()
                 if line.startswith("[download] Destination: "):
@@ -673,25 +792,95 @@ class TikTokDownloader(tk.Tk):
         else:
             err_msg = result.stderr.strip()
             self._log(f"❌ Échec : {err_msg[:150]}", "error")
+            self._save_failed(url, err_msg[:200], chat_id)
             if chat_id and self.auto_reply.get():
                 self._telegram_send(chat_id, "❌ Erreur lors du téléchargement de ce lien.", reply_to=msg_id)
             if link_id:
                 self._mark_done_on_vercel(link_id)
 
-    def _handle_slideshow(self, url, chat_id, msg_id, link_id):
-        """Gère la détection d'un diaporama : envoie le lien vers imagetiktok.vercel.app"""
+    # ── Sauvegarde des Diaporamas (Feature Slideshow History) ─────────────
+    def _load_slideshows(self):
+        if not os.path.exists(SLIDESHOW_FILE):
+            return []
+        with self.file_lock:
+            try:
+                with open(SLIDESHOW_FILE, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                return data if isinstance(data, list) else []
+            except:
+                return []
+
+    def _save_slideshow(self, original_url, image_link, chat_id=None, sender_name=None):
+        """Sauvegarde un lien de diaporama dans slideshow_history.json"""
+        with self.file_lock:
+            data = []
+            if os.path.exists(SLIDESHOW_FILE):
+                try:
+                    with open(SLIDESHOW_FILE, "r", encoding="utf-8") as f:
+                        data = json.load(f)
+                except: data = []
+            entry = {
+                "url":          original_url,
+                "image_link":   image_link,
+                "chat_id":      str(chat_id) if chat_id else None,
+                "sender":       sender_name or "Manuel",
+                "date":         datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            }
+            data.append(entry)
+            with open(SLIDESHOW_FILE, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2, ensure_ascii=False)
+            self._log(f"💾 Diaporama sauvegardé dans l'historique local.", "info")
+
+    # ── Sauvegarde des Échecs (Feature Failed History) ─────────────────
+    def _load_failed(self):
+        if not os.path.exists(FAILED_FILE):
+            return []
+        with self.file_lock:
+            try:
+                with open(FAILED_FILE, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                return data if isinstance(data, list) else []
+            except:
+                return []
+
+    def _save_failed(self, url, error_msg, chat_id=None):
+        """Sauvegarde un lien en échec dans failed_history.json"""
+        with self.file_lock:
+            data = []
+            if os.path.exists(FAILED_FILE):
+                try:
+                    with open(FAILED_FILE, "r", encoding="utf-8") as f:
+                        data = json.load(f)
+                except: data = []
+            entry = {
+                "url":     url,
+                "error":   error_msg,
+                "chat_id": str(chat_id) if chat_id else None,
+                "date":    datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            }
+            data.append(entry)
+            with open(FAILED_FILE, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2, ensure_ascii=False)
+            self._log(f"💾 Lien en échec enregistré dans l'historique des erreurs.", "warn")
+
+    def _handle_slideshow(self, url, chat_id, msg_id, link_id, count=0):
+        """Gère la détection d'un diaporama : envoie le lien + sauvegarde locale"""
         parsed    = urllib.parse.urlsplit(url)
         clean_url = urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, parsed.path, "", ""))
         image_link = f"{IMAGE_SITE_URL}/?url={urllib.parse.quote(clean_url)}"
 
-        self._log(f"📸 Diaporama détecté : {url[:50]}...", "warn")
+        count_text = f" ({count} images)" if count > 0 else ""
+        self._log(f"📸 Diaporama{count_text} traité : {url[:50]}...", "ok")
+
+        # ── Sauvegarde locale permanente du diaporama ──
+        self._save_slideshow(clean_url, image_link, chat_id)
 
         if chat_id and self.auto_reply.get():
             msg = (
-                f"📸 *Diaporama détecté !*\n\n"
-                f"Ce contenu est un diaporama d'images.\n"
-                f"Cliquez le lien ci-dessous pour les télécharger en PNG haute résolution :\n\n"
-                f"🔗 [Télécharger les images]({image_link})\n\n"
+                f"📸 *Diaporama détecté{count_text} !*\n\n"
+                f"Ce contenu est un diaporama de photos TikTok.\n"
+                f"Les images ont été enregistrées localement et sont également visibles ici :\n\n"
+                f"🔗 [Télécharger les images en ligne]({image_link})\n\n"
                 f"_(Les images se chargent automatiquement !)_"
             )
             self._telegram_send(chat_id, msg, reply_to=msg_id, parse_mode="Markdown")
@@ -741,29 +930,36 @@ class TikTokDownloader(tk.Tk):
     # ── Fenêtre / Gestionnaire d'Historique (Feature 7) ────────────────────
     def _open_history_window(self):
         top = tk.Toplevel(self)
-        top.title("📜 Historique des Téléchargements")
-        top.geometry("600x450")
+        top.title("📜 Historique des Téléchargements & Diaporamas")
+        top.geometry("720x540")
         top.configure(bg=BG)
         top.transient(self)
 
-        tk.Label(top, text="📜 Historique des liens téléchargés", font=FONT_HEAD, bg=BG, fg=TEXT).pack(anchor="w", padx=20, pady=(15, 10))
+        # ── Onglets (Vidéos / Diaporamas) ────────────────────────────────
+        notebook = ttk.Notebook(top)
+        notebook.pack(fill="both", expand=True, padx=15, pady=15)
 
-        frame = tk.Frame(top, bg=CARD)
-        frame.pack(fill="both", expand=True, padx=20, pady=(0, 15))
+        # ── TAB 1 : Vidéos téléchargées ──────────────────────────────────
+        tab_videos = tk.Frame(notebook, bg=BG)
+        notebook.add(tab_videos, text="  🎥 Vidéos Téléchargées  ")
 
-        listbox = tk.Listbox(frame, bg=BG2, fg=TEXT2, font=FONT_SMALL, relief="flat", highlightthickness=0)
-        listbox.pack(side="left", fill="both", expand=True, padx=10, pady=10)
+        tk.Label(tab_videos, text="Liste des vidéos téléchargées", font=FONT_SMALL, bg=BG, fg=MUTED).pack(anchor="w", padx=10, pady=(8, 4))
 
-        sb = ttk.Scrollbar(frame, orient="vertical", command=listbox.yview)
-        sb.pack(side="right", fill="y", pady=10)
-        listbox.config(yscrollcommand=sb.set)
+        vid_frame = tk.Frame(tab_videos, bg=CARD)
+        vid_frame.pack(fill="both", expand=True, padx=10, pady=(0, 5))
+
+        listbox = tk.Listbox(vid_frame, bg=BG2, fg=TEXT2, font=FONT_SMALL, relief="flat", highlightthickness=0)
+        listbox.pack(side="left", fill="both", expand=True, padx=8, pady=8)
+        sb1 = ttk.Scrollbar(vid_frame, orient="vertical", command=listbox.yview)
+        sb1.pack(side="right", fill="y", pady=8)
+        listbox.config(yscrollcommand=sb1.set)
 
         history_items = self._load_history()
         for idx, item in enumerate(history_items, 1):
             listbox.insert("end", f"{idx}. {item}")
 
-        btn_row = tk.Frame(top, bg=BG)
-        btn_row.pack(fill="x", padx=20, pady=(0, 15))
+        btn_row1 = tk.Frame(tab_videos, bg=BG)
+        btn_row1.pack(fill="x", padx=10, pady=(0, 8))
 
         def open_folder():
             os.startfile(self.output_dir.get()) if os.name == 'nt' else subprocess.run(['open', self.output_dir.get()])
@@ -773,8 +969,124 @@ class TikTokDownloader(tk.Tk):
                 self._clear_history_data()
                 listbox.delete(0, "end")
 
-        tk.Button(btn_row, text="📁 Ouvrir le dossier", command=open_folder, bg=CARD2, fg=TEXT, font=FONT_SMALL, relief="flat", padx=12, pady=6, cursor="hand2").pack(side="left")
-        tk.Button(btn_row, text="🗑 Vider l'historique", command=clear_hist, bg=ACCENT, fg="#ffffff", font=FONT_SMALL, relief="flat", padx=12, pady=6, cursor="hand2").pack(side="right")
+        tk.Button(btn_row1, text="📁 Ouvrir le dossier", command=open_folder, bg=CARD2, fg=TEXT, font=FONT_SMALL, relief="flat", padx=12, pady=6, cursor="hand2").pack(side="left")
+        tk.Button(btn_row1, text="🗑 Vider l'historique", command=clear_hist, bg=ACCENT, fg="#ffffff", font=FONT_SMALL, relief="flat", padx=12, pady=6, cursor="hand2").pack(side="right")
+
+        # ── TAB 2 : Diaporamas sauvegardés ───────────────────────────────
+        tab_slides = tk.Frame(notebook, bg=BG)
+        notebook.add(tab_slides, text="  📸 Diaporamas  ")
+
+        tk.Label(tab_slides, text="Diaporamas détectés — cliquez sur un lien pour l'ouvrir dans le navigateur", font=FONT_SMALL, bg=BG, fg=MUTED).pack(anchor="w", padx=10, pady=(8, 4))
+
+        slide_frame = tk.Frame(tab_slides, bg=CARD)
+        slide_frame.pack(fill="both", expand=True, padx=10, pady=(0, 5))
+
+        slide_list = tk.Listbox(slide_frame, bg=BG2, fg=ACCENT2, font=FONT_SMALL, relief="flat",
+                                highlightthickness=0, selectbackground=CARD2)
+        slide_list.pack(side="left", fill="both", expand=True, padx=8, pady=8)
+        sb2 = ttk.Scrollbar(slide_frame, orient="vertical", command=slide_list.yview)
+        sb2.pack(side="right", fill="y", pady=8)
+        slide_list.config(yscrollcommand=sb2.set)
+
+        slideshows = self._load_slideshows()
+        slide_urls = []
+        for idx, entry in enumerate(reversed(slideshows), 1):
+            date_str = entry.get("date", "")[:16]
+            label = f"{idx}. [{date_str}] {entry.get('url', '')[:55]}..."
+            slide_list.insert("end", label)
+            slide_urls.append(entry.get("image_link", entry.get("url", "")))
+
+        def open_slide(event=None):
+            sel = slide_list.curselection()
+            if sel:
+                link = slide_urls[sel[0]]
+                import webbrowser
+                webbrowser.open(link)
+                self._log(f"🌐 Diaporama ouvert dans le navigateur.", "info")
+
+        slide_list.bind("<Double-Button-1>", open_slide)
+        slide_list.bind("<Return>", open_slide)
+
+        btn_row2 = tk.Frame(tab_slides, bg=BG)
+        btn_row2.pack(fill="x", padx=10, pady=(0, 8))
+
+        tk.Label(btn_row2, text="💡 Double-cliquez sur un lien pour l'ouvrir", font=FONT_SMALL, bg=BG, fg=MUTED).pack(side="left")
+
+        def clear_slides():
+            if messagebox.askyesno("Confirmer", "Vider l'historique des diaporamas ?", parent=top):
+                with self.file_lock:
+                    with open(SLIDESHOW_FILE, "w", encoding="utf-8") as f:
+                        json.dump([], f)
+                slide_list.delete(0, "end")
+                self._log("🗑️ Historique diaporamas vidé.", "warn")
+
+        tk.Button(btn_row2, text="🗑 Vider diaporamas", command=clear_slides, bg=ACCENT, fg="#ffffff",
+                  font=FONT_SMALL, relief="flat", padx=12, pady=6, cursor="hand2").pack(side="right")
+
+        # ── TAB 3 : Téléchargements en Échec ─────────────────────────────
+        tab_failed = tk.Frame(notebook, bg=BG)
+        notebook.add(tab_failed, text="  ❌ Échecs & Erreurs  ")
+
+        tk.Label(tab_failed, text="Liens n'ayant pas pu être téléchargés — double-cliquez pour relancer", font=FONT_SMALL, bg=BG, fg=MUTED).pack(anchor="w", padx=10, pady=(8, 4))
+
+        fail_frame = tk.Frame(tab_failed, bg=CARD)
+        fail_frame.pack(fill="both", expand=True, padx=10, pady=(0, 5))
+
+        fail_list = tk.Listbox(fail_frame, bg=BG2, fg=ACCENT, font=FONT_SMALL, relief="flat",
+                               highlightthickness=0, selectbackground=CARD2)
+        fail_list.pack(side="left", fill="both", expand=True, padx=8, pady=8)
+        sb3 = ttk.Scrollbar(fail_frame, orient="vertical", command=fail_list.yview)
+        sb3.pack(side="right", fill="y", pady=8)
+        fail_list.config(yscrollcommand=sb3.set)
+
+        failed_items = self._load_failed()
+        fail_urls = []
+        for idx, entry in enumerate(reversed(failed_items), 1):
+            date_str = entry.get("date", "")[:16]
+            url_str = entry.get("url", "")
+            err_short = entry.get("error", "")[:40]
+            label = f"{idx}. [{date_str}] {url_str[:45]}... | {err_short}"
+            fail_list.insert("end", label)
+            fail_urls.append(url_str)
+
+        def retry_failed(event=None):
+            sel = fail_list.curselection()
+            if sel:
+                target_url = fail_urls[sel[0]]
+                self.queue_count.set(self.queue_count.get() + 1)
+                self.download_queue.put((target_url, None, None, None, False))
+                self._log(f"🔄 Relance manuelle ajoutée à la file : {target_url[:50]}...", "info")
+                messagebox.showinfo("Relance", "Lien ré-ajouté à la file de téléchargement !", parent=top)
+
+        def copy_failed_url():
+            sel = fail_list.curselection()
+            if sel:
+                target_url = fail_urls[sel[0]]
+                self.clipboard_clear()
+                self.clipboard_append(target_url)
+                messagebox.showinfo("Copié", "Lien copié dans le presse-papier !", parent=top)
+
+        fail_list.bind("<Double-Button-1>", retry_failed)
+
+        btn_row3 = tk.Frame(tab_failed, bg=BG)
+        btn_row3.pack(fill="x", padx=10, pady=(0, 8))
+
+        tk.Button(btn_row3, text="🔄 Relancer le lien", command=retry_failed, bg=ACCENT2, fg="#000000",
+                  font=("Segoe UI", 9, "bold"), relief="flat", padx=12, pady=6, cursor="hand2").pack(side="left")
+        tk.Button(btn_row3, text="📋 Copier le lien", command=copy_failed_url, bg=CARD2, fg=TEXT,
+                  font=FONT_SMALL, relief="flat", padx=12, pady=6, cursor="hand2").pack(side="left", padx=(10, 0))
+
+        def clear_failed():
+            if messagebox.askyesno("Confirmer", "Vider l'historique des échecs ?", parent=top):
+                with self.file_lock:
+                    with open(FAILED_FILE, "w", encoding="utf-8") as f:
+                        json.dump([], f)
+                fail_list.delete(0, "end")
+                fail_urls.clear()
+                self._log("🗑️ Historique des échecs vidé.", "warn")
+
+        tk.Button(btn_row3, text="🗑 Vider les échecs", command=clear_failed, bg=ACCENT, fg="#ffffff",
+                  font=FONT_SMALL, relief="flat", padx=12, pady=6, cursor="hand2").pack(side="right")
 
     # ── Fermeture propre de l'application (Feature 8) ─────────────────────
     def _on_closing(self):
