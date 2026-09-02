@@ -1,0 +1,8 @@
+{
+  "version": 2,
+  "rewrites": [
+    { "source": "/api/webhook", "destination": "/api/webhook" },
+    { "source": "/api/pending", "destination": "/api/pending" },
+    { "source": "/api/mark-done", "destination": "/api/mark-done" }
+  ]
+}
