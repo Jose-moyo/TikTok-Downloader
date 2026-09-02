@@ -135,8 +135,8 @@ class TikTokDownloader(tk.Tk):
         # Worker de téléchargement en arrière-plan
         threading.Thread(target=self._worker, daemon=True).start()
 
-        # Lancement initial des vérifications Vercel
-        threading.Thread(target=self._fetch_pending_links, daemon=True).start()
+        # Message d'accueil (aucun téléchargement automatique au démarrage)
+        self._log("ℹ️ Prêt. Choisissez votre dossier, puis cliquez sur '▶ Connecter le Bot' pour démarrer.", "info")
 
     # ── Paramètres & Thread-Safety ──────────────────────────────────────────
     def _load_settings(self):
