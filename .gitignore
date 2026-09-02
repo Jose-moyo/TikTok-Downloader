@@ -1,0 +1,28 @@
+﻿# Fichiers de données locales
+history.json
+settings.json
+slideshow_history.json
+failed_history.json
+
+# Cache Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.spec
+build/
+dist/
+
+# Node.js
+node_modules/
+.npm/
+
+# Environnement
+.env
+.env.local
+.venv/
+venv/
+
+# Système
+.DS_Store
+Thumbs.db
+*.log

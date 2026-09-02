@@ -1,126 +1,135 @@
-# 🎬 TikTok Downloader
+﻿# 🚀 TikTok Downloader Pro + Bot Telegram & Webhook Vercel
 
-Une application Windows avec interface graphique pour télécharger des vidéos TikTok automatiquement — manuellement ou via un **bot Telegram**.
-
----
-
-## ✨ Fonctionnalités
-
-- ⬇️ **Téléchargement automatique** des vidéos TikTok avec le titre comme nom de fichier
-- 📋 **Saisie manuelle** de liens (un par ligne)
-- 📂 **Import d'un fichier `.txt`** contenant une liste de liens
-- 🤖 **Bot Telegram intégré** — envoyez un lien depuis votre téléphone, la vidéo se télécharge sur votre PC
-- 📁 **Dossier de destination** personnalisable
-- 📜 **Journal en temps réel** de chaque téléchargement
-- 🪟 Convertissable en `.exe` Windows (aucun terminal requis)
+Application complète de téléchargement et d'automatisation pour TikTok (Vidéos MP4 HD, Audio MP3, Diaporamas photos) avec synchronisation en temps réel via Bot Telegram, base de données Upstash Redis et Serverless Webhook Vercel.
 
 ---
 
-## 📋 Prérequis
+## 🌟 Fonctionnalités Principales
 
-- **Python 3.8+** — [python.org](https://www.python.org/downloads/) *(cocher "Add to PATH" lors de l'installation)*
-- **yt-dlp**
-
-```bash
-pip install yt-dlp
-```
-
-> Tkinter est inclus par défaut avec Python. Aucune autre dépendance requise.
-
----
-
-## 🚀 Installation & Lancement
-
-```bash
-# 1. Cloner le dépôt
-git clone https://github.com/votre-username/tiktok-downloader.git
-cd tiktok-downloader
-
-# 2. Installer yt-dlp
-pip install yt-dlp
-
-# 3. Lancer l'application
-python tiktok_downloader.py
-```
+- **🎥 Téléchargement Vidéo MP4 HD** : Qualité maximale sans filigrane via `yt-dlp`.
+- **🎵 Mode Audio MP3** : Extraction automatique du son/musique en ajoutant `#audio` ou `mp3` dans vos messages Telegram ou depuis l'interface.
+- **📸 Gestionnaire de Diaporamas** : Détection automatique des publications photos TikTok, redirection web et sauvegarde locale permanente (`slideshow_history.json`).
+- **🤖 Bot Telegram & Polling Automatique** : Envoyez vos liens depuis votre téléphone sur Telegram, le PC les récupère et les télécharge automatiquement toutes les 15 secondes.
+- **🔄 Watchdog & Auto-Repair** : Surveillance continue du thread de polling pour garantir qu'aucun téléchargement n'est interrompu.
+- **📜 Historique complet à 3 onglets** :
+  1. *🎥 Vidéos Téléchargées*
+  2. *📸 Diaporamas sauvegardés* (double-clic pour ouvrir dans le navigateur)
+  3. *❌ Échecs & Erreurs* (avec bouton de relance automatique en 1 clic)
+- **🍪 Contournement des blocages TikTok** : Système de retry automatique avec cookies de navigateur (Chrome, Firefox, Edge).
+- **🛑 Démarrage Manuel sécurisé** : L'application ne télécharge rien au lancement tant que vous n'avez pas choisi votre dossier et cliqué sur **Démarrer**.
 
 ---
 
-## 🤖 Configuration du Bot Telegram
-
-1. Ouvrez Telegram et cherchez **@BotFather**
-2. Tapez `/newbot` et suivez les instructions
-3. Copiez le **token** reçu
-4. Ouvrez `tiktok_downloader.py` et remplacez la ligne :
-
-```python
-BOT_TOKEN = "VOTRE_TOKEN_ICI"
-```
-
-5. Lancez l'application, cliquez sur **▶ Démarrer le bot**
-6. Envoyez un lien TikTok à votre bot → la vidéo se télécharge automatiquement !
-
----
-
-## 📂 Utiliser un fichier .txt
-
-Créez un fichier texte avec un lien par ligne :
+## 📁 Structure du Projet
 
 ```
-https://www.tiktok.com/@utilisateur/video/123456789
-https://www.tiktok.com/@utilisateur/video/987654321
-https://www.tiktok.com/@utilisateur/video/111222333
-```
-
-Dans l'application, cliquez sur **📂 Importer un fichier .txt** et sélectionnez votre fichier.
-
----
-
-## 🪟 Créer un .exe Windows
-
-Pour distribuer l'application sans avoir besoin de Python :
-
-```bash
-# Installer PyInstaller
-pip install pyinstaller
-
-# Générer le .exe
-pyinstaller --onefile --windowed --name "TikTok Downloader" tiktok_downloader.py
-```
-
-Le fichier `.exe` sera disponible dans le dossier `dist/`.
-
-> ⚠️ **yt-dlp doit être installé** (`pip install yt-dlp`) sur la machine qui exécute le `.exe`.
-
----
-
-## 🗂️ Structure du projet
-
-```
-tiktok-downloader/
+TikTok-Downloader/
 │
-├── tiktok_downloader.py   # Application principale
-└── README.md              # Documentation
+├── tiktok_downloaderV1.0.0.py    # Application de bureau Python (Interface Tkinter)
+├── README.md                      # Guide d'installation et de configuration
+├── .gitignore                     # Fichiers exclus de Git
+│
+└── tiktok-bot-webhook/            # Serveur Webhook Serverless (Vercel)
+    ├── vercel.json                # Configuration Vercel
+    ├── package.json               # Dépendances Node.js (@upstash/redis)
+    └── api/
+        ├── webhook.js             # Réception des messages Telegram & filtrage TikTok Lite
+        ├── pending.js             # API fournissant les liens en attente au PC
+        └── mark-done.js           # API marquant les téléchargements terminés
 ```
 
 ---
 
-## 🛠️ Technologies utilisées
+## 🚀 Guide d'Installation & Configuration de A à Z
 
-| Outil | Rôle |
-|---|---|
-| Python + Tkinter | Interface graphique |
-| yt-dlp | Téléchargement des vidéos |
-| API Telegram Bot | Réception des liens via Telegram |
-| PyInstaller | Compilation en .exe Windows |
-
----
-
-## ⚠️ Avertissement
-
-Ce projet est destiné à un **usage personnel uniquement**. Respectez les conditions d'utilisation de TikTok et les droits d'auteur des créateurs de contenu. Ne téléchargez que des vidéos pour lesquelles vous avez le droit de le faire.
+### ÉTAPE 1 : Prérequis sur votre Ordinateur
+1. Installez **Python 3.10 ou supérieur** (cochez *"Add Python to PATH"* lors de l'installation).
+2. Installez **Node.js (v18+)** si vous modifiez le Webhook localement.
+3. Installez les dépendances Python requises :
+```bash
+pip install yt-dlp[default,curl-cffi]
+```
 
 ---
 
-## 📄 Licence
+### ÉTAPE 2 : Création du Bot Telegram
+1. Ouvrez Telegram et recherchez **`@BotFather`**.
+2. Envoyez la commande `/newbot`.
+3. Donnez un **nom** à votre bot (ex: `Mon TikTok Downloader`), puis un **nom d'utilisateur** se terminant par `bot` (ex: `mon_tiktok_dl_bot`).
+4. **BotFather** vous donnera un **Token d'API** (format : `1234567890:ABCdefGHIjklMNOpqrs...`).
+5. Conservez précieusement ce Token !
 
-MIT License — libre d'utilisation, de modification et de distribution.
+---
+
+### ÉTAPE 3 : Base de Données Gratuite (Upstash Redis)
+1. Rendez-vous sur [Upstash.com](https://upstash.com) et créez un compte gratuit.
+2. Cliquez sur **"Create Database"** (sélectionnez Redis, région proche de vous, plan Gratuit).
+3. Dans les détails de votre base de données, faites défiler jusqu'à la section **REST API** et copiez :
+   - `UPSTASH_REDIS_REST_URL` (ex : `https://xxxx-xxxxx.upstash.io`)
+   - `UPSTASH_REDIS_REST_TOKEN` (ex : `AZxxASxx...`)
+
+---
+
+### ÉTAPE 4 : Déploiement du Webhook sur Vercel
+1. Rendez-vous sur [Vercel.com](https://vercel.com) et connectez votre compte GitHub.
+2. Cliquez sur **"Add New Project"** et importez le dépôt GitHub **`TikTok-Downloader`** (sélectionnez le dossier racine ou `tiktok-bot-webhook`).
+3. Dans **Settings > Environment Variables**, ajoutez les 4 variables d'environnement suivantes :
+
+| Nom de la variable | Valeur |
+| :--- | :--- |
+| `TELEGRAM_BOT_TOKEN` | Votre token Telegram obtenu auprès de BotFather |
+| `UPSTASH_REDIS_REST_URL` | Votre URL REST Upstash Redis |
+| `UPSTASH_REDIS_REST_TOKEN` | Votre Token REST Upstash Redis |
+| `API_SECRET` | Un mot de passe secret de votre choix (ex: `monsecret123`) |
+
+4. Cliquez sur **Deploy**.
+5. Une fois le déploiement terminé, Vercel vous donne une URL (ex : `https://mon-tiktok-webhook.vercel.app`).
+
+---
+
+### ÉTAPE 5 : Lier Telegram au Webhook Vercel
+Ouvrez votre navigateur web et collez cette URL en remplaçant par votre Token et votre domaine Vercel :
+
+```
+https://api.telegram.org/bot<VOTRE_TELEGRAM_TOKEN>/setWebhook?url=https://<VOTRE_DOMAINE_VERCEL>/api/webhook
+```
+
+👉 Vous devez recevoir la réponse :
+```json
+{"ok": true, "result": true, "description": "Webhook was set"}
+```
+
+---
+
+### ÉTAPE 6 : Lancement de l'Application sur PC (VS Code / Antigravity)
+
+1. Ouvrez le projet dans **VS Code** ou **Antigravity IDE**.
+2. Dans le fichier `tiktok_downloaderV1.0.0.py`, vérifiez les constantes (lignes 60-65) :
+```python
+VERCEL_API_URL  = "https://<VOTRE_DOMAINE_VERCEL>"
+API_SECRET      = "monsecret123"   # Doit correspondre à la variable Vercel API_SECRET
+IMAGE_SITE_URL  = "https://imagetiktok.vercel.app"
+```
+3. Exécutez l'application :
+```bash
+python tiktok_downloaderV1.0.0.py
+```
+
+---
+
+## 🎯 Utilisation Quotidienne
+
+1. **Lancement** : Ouvrez l'application. Elle reste en attente sans rien télécharger.
+2. **Choix du dossier** : Sélectionnez votre dossier de téléchargement avec le bouton 📁.
+3. **Démarrage** : Cliquez sur **`▶ Connecter le Bot (Polling Automatique)`**.
+4. **Partage depuis votre téléphone** :
+   - Envoyez simplement un lien TikTok sur votre Bot Telegram ➔ **Vidéo MP4 téléchargée sur le PC**.
+   - Envoyez `https://vm.tiktok.com/... #audio` ou `mp3` ➔ **Audio MP3 extrait automatiquement**.
+   - Envoyez un diaporama photos ➔ **Lien web sauvegardé dans l'historique**.
+5. **Mode Manuel** : Vous pouvez aussi coller directement une liste de liens dans la zone de texte du logiciel et cliquer sur **`⬇ Télécharger la liste`**.
+
+---
+
+## 🛡️ Licence & Auteur
+- **Développeur** : [Jose-moyo](https://github.com/Jose-moyo)
+- **Email** : `Joselesagem@gmail.com`
