@@ -1,0 +1,1 @@
+yt-dlp[default,curl-cffi]>=2024.08.01

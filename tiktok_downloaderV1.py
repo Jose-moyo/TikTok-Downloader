@@ -1,4 +1,4 @@
-﻿import re
+import re
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 import threading
@@ -67,6 +67,7 @@ HISTORY_FILE    = "history.json"
 SETTINGS_FILE   = "settings.json"
 SLIDESHOW_FILE  = "slideshow_history.json"
 FAILED_FILE     = "failed_history.json"
+PENDING_QUEUE_FILE = "pending_queue.json"
 
 # URL de votre webhook Vercel
 VERCEL_API_URL  = "https://tiktok-bot-webhook.vercel.app"
@@ -113,14 +114,19 @@ class TikTokDownloader(tk.Tk):
         self.bot_token      = tk.StringVar(value=self.settings.get("bot_token", "8614778098:AAFP7kp1feHkCnw6Qu80WA1Yvo9CJuwFwFI"))
         self.auto_reply     = tk.BooleanVar(value=self.settings.get("auto_reply", True))
         self.skip_dupes     = tk.BooleanVar(value=self.settings.get("skip_dupes", True))
+        self.auto_start     = tk.BooleanVar(value=self.settings.get("auto_start", False))
         self.download_fmt   = tk.StringVar(value=self.settings.get("download_fmt", "auto")) # auto, video, audio
         self.token_visible  = tk.BooleanVar(value=False)
         
         self.bot_running    = False
         self.polling_active = False
         self.polling_thread = None  # Suivi du thread de polling pour le watchdog
+        self.download_active_event = threading.Event()
 
         self.download_queue = queue.Queue()
+        self.enqueued_urls  = set()
+        self.enqueued_ids   = set()
+        self.history_set    = set(self._load_history())
         self.stats_total    = tk.IntVar(value=0)
         self.stats_history  = tk.IntVar(value=0)
         self.queue_count    = tk.IntVar(value=0)
@@ -131,12 +137,20 @@ class TikTokDownloader(tk.Tk):
         self._build_ui()
         self._check_deps()
         self._load_history_count()
+        self._load_pending_queue()
 
         # Worker de téléchargement en arrière-plan
         threading.Thread(target=self._worker, daemon=True).start()
 
-        # Message d'accueil (aucun téléchargement automatique au démarrage)
-        self._log("ℹ️ Prêt. Choisissez votre dossier, puis cliquez sur '▶ Connecter le Bot' pour démarrer.", "info")
+        # Démarrage automatique ou message d'accueil
+        if self.auto_start.get():
+            self._log("🚀 Démarrage automatique activé. Lancement du téléchargement...", "info")
+            self.after(800, self._toggle_bot)
+        else:
+            if self.queue_count.get() > 0:
+                self._log(f"🔄 Reprise prête : {self.queue_count.get()} lien(s) restant(s) en attente. Cliquez sur '▶ Démarrer le téléchargement' pour reprendre.", "info")
+            else:
+                self._log("ℹ️ Prêt. Choisissez votre dossier, puis cliquez sur '▶ Démarrer le téléchargement'.", "info")
 
     # ── Paramètres & Thread-Safety ──────────────────────────────────────────
     def _load_settings(self):
@@ -154,6 +168,7 @@ class TikTokDownloader(tk.Tk):
                 "bot_token":    self.bot_token.get(),
                 "auto_reply":   self.auto_reply.get(),
                 "skip_dupes":   self.skip_dupes.get(),
+                "auto_start":   self.auto_start.get(),
                 "download_fmt": self.download_fmt.get(),
             }
             try:
@@ -175,15 +190,17 @@ class TikTokDownloader(tk.Tk):
                 return []
 
     def _load_history_count(self):
-        count = len(self._load_history())
+        self.history_set = set(self._load_history())
+        count = len(self.history_set)
         self.stats_history.set(count)
         self.stats_total.set(count)
 
     def _is_downloaded(self, url):
-        return url in self._load_history()
+        return url in self.history_set
 
     def _save_download(self, url):
         with self.file_lock:
+            self.history_set.add(url)
             data = []
             if os.path.exists(HISTORY_FILE):
                 try:
@@ -201,13 +218,76 @@ class TikTokDownloader(tk.Tk):
         with self.file_lock:
             with open(HISTORY_FILE, "w", encoding="utf-8") as f:
                 json.dump([], f)
+        self.history_set.clear()
         self._load_history_count()
         self._log("🗑️ Historique réinitialisé.", "warn")
+
+    # ── Sauvegarde et Restauration de la File d'attente (Reprise automatique) ──
+    def _load_pending_queue(self):
+        """Restaure les téléchargements non terminés lors de la dernière session"""
+        if not os.path.exists(PENDING_QUEUE_FILE):
+            return
+        with self.file_lock:
+            try:
+                with open(PENDING_QUEUE_FILE, "r", encoding="utf-8") as f:
+                    saved_items = json.load(f)
+            except Exception:
+                saved_items = []
+
+        if not isinstance(saved_items, list) or not saved_items:
+            return
+
+        restored_count = 0
+        for item in saved_items:
+            if not isinstance(item, (list, tuple)) or len(item) == 0:
+                continue
+            url = item[0]
+            link_id = item[3] if len(item) > 3 else None
+
+            # Si déjà téléchargé auparavant, on passe et on acquitte sur Vercel
+            if self.skip_dupes.get() and self._is_downloaded(url):
+                if link_id:
+                    self._mark_done_on_vercel(link_id)
+                continue
+
+            if url in self.enqueued_urls or (link_id and link_id in self.enqueued_ids):
+                continue
+
+            self.enqueued_urls.add(url)
+            if link_id:
+                self.enqueued_ids.add(link_id)
+            self.download_queue.put(item)
+            restored_count += 1
+
+        self.queue_count.set(restored_count)
+        if restored_count > 0:
+            self._log(f"📂 {restored_count} téléchargement(s) en attente restauré(s) pour la reprise.", "info")
+
+    def _save_pending_queue(self):
+        """Sauvegarde les liens restants dans pending_queue.json de manière thread-safe"""
+        with self.file_lock:
+            try:
+                items = list(self.download_queue.queue)
+                with open(PENDING_QUEUE_FILE, "w", encoding="utf-8") as f:
+                    json.dump(items, f, indent=2)
+            except Exception:
+                pass
 
     # ── Worker de file d'attente ─────────────────────────────────────────────
     def _worker(self):
         while True:
-            item = self.download_queue.get()
+            # Attend que le téléchargement soit actif (démarré)
+            self.download_active_event.wait()
+            try:
+                item = self.download_queue.get(timeout=0.5)
+            except queue.Empty:
+                continue
+
+            # Si l'utilisateur a arrêté le téléchargement pendant l'attente
+            if not self.download_active_event.is_set():
+                self.download_queue.put(item)
+                continue
+
             if len(item) == 2:
                 url, chat_id = item
                 msg_id, link_id, is_audio = None, None, False
@@ -220,14 +300,38 @@ class TikTokDownloader(tk.Tk):
             else:
                 url, chat_id, msg_id, link_id, is_audio = item
 
+            # Vérification si le lien a déjà été téléchargé
+            if self.skip_dupes.get() and self._is_downloaded(url):
+                if link_id:
+                    self._mark_done_on_vercel(link_id)
+                if link_id and link_id in self.enqueued_ids:
+                    self.enqueued_ids.discard(link_id)
+                if url in self.enqueued_urls:
+                    self.enqueued_urls.discard(url)
+                q_left = max(0, self.queue_count.get() - 1)
+                self.queue_count.set(q_left)
+                self.download_queue.task_done()
+                self._save_pending_queue()
+                continue
+
             self._set_progress(True)
-            self._process_download(url, chat_id, msg_id, link_id, is_audio)
-            
-            q_left = max(0, self.queue_count.get() - 1)
-            self.queue_count.set(q_left)
-            if q_left == 0:
-                self._set_progress(False)
-            self.download_queue.task_done()
+            try:
+                self._process_download(url, chat_id, msg_id, link_id, is_audio)
+            finally:
+                if link_id and link_id in self.enqueued_ids:
+                    self.enqueued_ids.discard(link_id)
+                if url in self.enqueued_urls:
+                    self.enqueued_urls.discard(url)
+
+                q_left = max(0, self.queue_count.get() - 1)
+                self.queue_count.set(q_left)
+                self._save_pending_queue()
+
+                if q_left == 0:
+                    self._set_progress(False)
+                    if self.bot_running:
+                        self._log("✨ Tous les téléchargements en file sont terminés ! En veille pour les nouveaux liens...", "ok")
+                self.download_queue.task_done()
 
     # ── Polling Continu Vercel (Feature 1 & 2) ──────────────────────────────
     def _polling_loop(self):
@@ -276,8 +380,7 @@ class TikTokDownloader(tk.Tk):
             if count == 0:
                 return
 
-            self._log(f"📥 Vercel : {count} lien(s) trouvé(s) ! Traitement...", "ok")
-
+            new_links_added = 0
             for link_data in links:
                 raw_text = link_data.get("url", "")
                 chat_id  = link_data.get("chat_id")
@@ -292,14 +395,27 @@ class TikTokDownloader(tk.Tk):
 
                 for url, is_audio in extracted_items:
                     if self.skip_dupes.get() and self._is_downloaded(url):
-                        self._log(f"⏭️ Déjà téléchargé (sauté) : {url[:45]}...", "warn")
-                        self._mark_done_on_vercel(link_id)
+                        if link_id:
+                            self._mark_done_on_vercel(link_id)
                         continue
+
+                    # Évite d'ajouter des doublons si le lien est déjà en cours ou en file
+                    if (link_id and link_id in self.enqueued_ids) or (url in self.enqueued_urls):
+                        continue
+
+                    if link_id:
+                        self.enqueued_ids.add(link_id)
+                    self.enqueued_urls.add(url)
 
                     self.queue_count.set(self.queue_count.get() + 1)
                     self.download_queue.put((url, chat_id, msg_id, link_id, is_audio))
+                    new_links_added += 1
                     fmt_label = " (Audio MP3)" if is_audio else ""
                     self._log(f"📌 En file{fmt_label} : {url[:50]}...", "info")
+
+            if new_links_added > 0:
+                self._save_pending_queue()
+                self._log(f"📥 {new_links_added} nouveau(x) lien(s) ajouté(s) à la file.", "ok")
 
         except Exception:
             pass
@@ -382,7 +498,7 @@ class TikTokDownloader(tk.Tk):
         stats_frame.pack(side="right")
 
         # Badge statut bot
-        self.bot_badge = tk.Label(stats_frame, text="● Bot Hors Ligne", font=("Segoe UI", 9, "bold"),
+        self.bot_badge = tk.Label(stats_frame, text="● En attente de démarrage", font=("Segoe UI", 9, "bold"),
                                    bg="#1a1a1a", fg=ACCENT, padx=12, pady=5, relief="flat")
         self.bot_badge.pack(side="left", padx=(0, 15))
 
@@ -467,9 +583,10 @@ class TikTokDownloader(tk.Tk):
         toggle_row.pack(fill="x", pady=(0, 12))
         self._toggle_btn(toggle_row, self.auto_reply, "Réponses automatiques Telegram")
         self._toggle_btn(toggle_row, self.skip_dupes, "Ignorer les doublons (historique)")
+        self._toggle_btn(toggle_row, self.auto_start, "Reprise / Démarrage auto")
 
-        # Bouton connexion/déconnexion (Feature 2)
-        self.conn_btn = tk.Button(bot_inner, text="▶  Connecter le Bot (Polling Automatique)",
+        # Bouton Démarrer / Arrêter
+        self.conn_btn = tk.Button(bot_inner, text="▶  Démarrer le téléchargement",
                                    command=self._toggle_bot,
                                    bg=ACCENT2, fg="#000000", font=("Segoe UI", 10, "bold"),
                                    relief="flat", pady=10, cursor="hand2")
@@ -509,20 +626,44 @@ class TikTokDownloader(tk.Tk):
         tk.Label(log_header, text="📋  Journal des téléchargements", font=FONT_HEAD,
                   bg=BG, fg=TEXT).pack(side="left")
 
-        # File d'attente
+        # File d'attente et Boutons de contrôle
         queue_frame = tk.Frame(log_header, bg=BG)
         queue_frame.pack(side="right")
         tk.Label(queue_frame, text="File : ", font=FONT_SMALL, bg=BG, fg=MUTED).pack(side="left")
         tk.Label(queue_frame, textvariable=self.queue_count, font=("Segoe UI", 9, "bold"),
                   bg=BG, fg=ACCENT2).pack(side="left")
+
+        # Boutons de Scroll Rapide dans le Journal
+        tk.Button(queue_frame, text="⬆ Début", command=self._scroll_log_top,
+                   bg=CARD2, fg=TEXT2, font=FONT_SMALL, relief="flat", padx=6, cursor="hand2").pack(side="left", padx=(10, 2))
+        tk.Button(queue_frame, text="⬇ Fin", command=self._scroll_log_bottom,
+                   bg=CARD2, fg=TEXT2, font=FONT_SMALL, relief="flat", padx=6, cursor="hand2").pack(side="left", padx=(2, 6))
+
         tk.Button(queue_frame, text="🗑 Effacer", command=self._clear_log,
-                   bg=BG, fg=MUTED, font=FONT_SMALL, relief="flat", padx=8, cursor="hand2").pack(side="left", padx=(10, 0))
+                   bg=BG, fg=MUTED, font=FONT_SMALL, relief="flat", padx=8, cursor="hand2").pack(side="left", padx=(4, 0))
 
         log_card = tk.Frame(content, bg=CARD)
         log_card.pack(fill="both", expand=True, padx=20, pady=(0, 20))
-        self.log_box = tk.Text(log_card, height=12, bg=BG2, fg=MUTED, font=FONT_MONO,
-                                state="disabled", padx=10, pady=8, relief="flat")
-        self.log_box.pack(fill="both", expand=True, padx=10, pady=10)
+
+        # Cadre avec ascenseur vertical (Scrollbar) pour naviguer facilement
+        log_box_frame = tk.Frame(log_card, bg=BG2)
+        log_box_frame.pack(fill="both", expand=True, padx=10, pady=10)
+
+        log_scrollbar = ttk.Scrollbar(log_box_frame, orient="vertical")
+        self.log_box = tk.Text(log_box_frame, height=13, bg=BG2, fg=MUTED, font=FONT_MONO,
+                                state="disabled", padx=10, pady=8, relief="flat",
+                                yscrollcommand=log_scrollbar.set)
+        log_scrollbar.config(command=self.log_box.yview)
+
+        log_scrollbar.pack(side="right", fill="y")
+        self.log_box.pack(side="left", fill="both", expand=True)
+
+        # Défilement à la molette sur le journal sans faire défiler la fenêtre principale
+        def _on_log_mousewheel(event):
+            self.log_box.yview_scroll(int(-1 * (event.delta / 120)), "units")
+            return "break"
+
+        self.log_box.bind("<MouseWheel>", _on_log_mousewheel)
 
         self.log_box.tag_config("ok",    foreground=GREEN)
         self.log_box.tag_config("error", foreground=ACCENT)
@@ -590,6 +731,14 @@ class TikTokDownloader(tk.Tk):
         self.log_box.delete("1.0", "end")
         self.log_box.config(state="disabled")
 
+    def _scroll_log_top(self):
+        """Fait défiler le journal tout en haut"""
+        self.log_box.yview_moveto(0.0)
+
+    def _scroll_log_bottom(self):
+        """Fait défiler le journal tout en bas"""
+        self.log_box.yview_moveto(1.0)
+
     # ── Téléchargement manuel ───────────────────────────────────────────────
     def _start_manual_download(self):
         raw = self.links_text.get("1.0", "end-1c").strip()
@@ -597,10 +746,24 @@ class TikTokDownloader(tk.Tk):
         if not items:
             self._log("⚠️ Aucun lien TikTok valide détecté.", "warn")
             return
+        added = 0
         for url, is_audio in items:
+            if self.skip_dupes.get() and self._is_downloaded(url):
+                self._log(f"⏭️ Déjà téléchargé (sauté) : {url[:45]}...", "warn")
+                continue
+            if url in self.enqueued_urls:
+                continue
+            self.enqueued_urls.add(url)
             self.queue_count.set(self.queue_count.get() + 1)
             self.download_queue.put((url, None, None, None, is_audio))
-        self._log(f"📥 {len(items)} élément(s) TikTok ajouté(s) à la file d'attente.", "ok")
+            added += 1
+        if added > 0:
+            self._save_pending_queue()
+            self._log(f"📥 {added} élément(s) TikTok ajouté(s) à la file d'attente.", "ok")
+            # Lance automatiquement le traitement si le worker était en attente
+            self.download_active_event.set()
+        else:
+            self._log("ℹ️ Tous les liens saisis sont déjà téléchargés ou déjà en file.", "warn")
 
     # ── Traitement d'un téléchargement (Support MP3, MP4 HD & Diaporamas) ────
     def _process_download(self, url, chat_id, msg_id=None, link_id=None, is_audio_requested=False):
@@ -669,15 +832,39 @@ class TikTokDownloader(tk.Tk):
                 if media_url:
                     ext = ".mp3" if download_audio else ".mp4"
                     dest_file = os.path.join(out_dir, f"{clean_title}{ext}")
+                    part_file = dest_file + ".part"
                     
                     self._log(f"⬇️  Téléchargement {type_str} : {raw_title[:45]}...", "info")
                     r_media = urllib.request.Request(media_url, headers={"User-Agent": "Mozilla/5.0"})
-                    with urllib.request.urlopen(r_media, timeout=30) as r, open(dest_file, "wb") as f:
-                        while True:
-                            chunk = r.read(64 * 1024)
-                            if not chunk:
-                                break
-                            f.write(chunk)
+                    try:
+                        with urllib.request.urlopen(r_media, timeout=30) as r, open(part_file, "wb") as f:
+                            while True:
+                                if not self.download_active_event.is_set():
+                                    raise InterruptedError("Arrêté par l'utilisateur")
+                                chunk = r.read(64 * 1024)
+                                if not chunk:
+                                    break
+                                f.write(chunk)
+
+                        if os.path.exists(dest_file):
+                            try: os.remove(dest_file)
+                            except: pass
+                        os.replace(part_file, dest_file)
+                    except InterruptedError:
+                        if os.path.exists(part_file):
+                            try: os.remove(part_file)
+                            except: pass
+                        self._log(f"⏸ Téléchargement interrompu proprement : {raw_title[:40]}...", "warn")
+                        # Réinsère dans la file pour reprise automatique
+                        self.download_queue.put((url, chat_id, msg_id, link_id, download_audio))
+                        self.queue_count.set(self.queue_count.get() + 1)
+                        self._save_pending_queue()
+                        return
+                    except Exception as e_dl:
+                        if os.path.exists(part_file):
+                            try: os.remove(part_file)
+                            except: pass
+                        raise e_dl
 
                     self._log(f"✅ {type_str} Téléchargé : {os.path.basename(dest_file)}", "ok")
                     self._save_download(url)
@@ -907,23 +1094,28 @@ class TikTokDownloader(tk.Tk):
         else:
             self._telegram_send(chat_id, msg, reply_to=msg_id, parse_mode="HTML")
 
-    # ── Bot Telegram & Polling (Feature 1 & 2) ────────────────────────────
+    # ── Téléchargement Automatique & Polling ──────────────────────────────────
     def _toggle_bot(self):
         if self.bot_running:
             self.bot_running = False
             self.polling_active = False
-            self.conn_btn.config(text="▶  Connecter le Bot (Polling Automatique)", bg=ACCENT2, fg="#000000")
-            self.bot_badge.config(text="● Bot Hors Ligne", fg=ACCENT)
-            self._log("⏹ Bot et Polling arrêtés.", "warn")
+            self.download_active_event.clear()
+            self.conn_btn.config(text="▶  Démarrer le téléchargement", bg=ACCENT2, fg="#000000")
+            self.bot_badge.config(text="● Téléchargement En pause", fg=YELLOW)
+            self._log("⏹ Téléchargement mis en pause.", "warn")
+            self._save_pending_queue()
             self._save_settings()
         else:
             self.bot_running = True
             self.polling_active = True
-            self.conn_btn.config(text="■  Déconnecter le Bot", bg=CARD2, fg=TEXT)
-            self.bot_badge.config(text="● Bot En Ligne (Check 15s)", fg=GREEN)
-            self._log("▶ Bot démarré en Polling Automatique (15s).", "ok")
+            self.download_active_event.set()
+            self.conn_btn.config(text="⏹  Arrêter le téléchargement", bg=CARD2, fg=TEXT)
+            self.bot_badge.config(text="● En cours (Check 15s)", fg=GREEN)
+            self._log("▶ Téléchargement démarré. Vérification des liens toutes les 15s...", "ok")
             self._save_settings()
             self._start_polling_thread()
+            # Lancement immédiat d'une vérification
+            threading.Thread(target=self._fetch_pending_links, daemon=True).start()
             # Lancement du watchdog qui surveille et redémarre le thread si nécessaire
             threading.Thread(target=self._polling_watchdog, daemon=True).start()
 
@@ -1053,6 +1245,10 @@ class TikTokDownloader(tk.Tk):
             sel = fail_list.curselection()
             if sel:
                 target_url = fail_urls[sel[0]]
+                if target_url in self.enqueued_urls:
+                    messagebox.showinfo("Information", "Ce lien est déjà dans la file d'attente !", parent=top)
+                    return
+                self.enqueued_urls.add(target_url)
                 self.queue_count.set(self.queue_count.get() + 1)
                 self.download_queue.put((target_url, None, None, None, False))
                 self._log(f"🔄 Relance manuelle ajoutée à la file : {target_url[:50]}...", "info")
@@ -1092,6 +1288,8 @@ class TikTokDownloader(tk.Tk):
     def _on_closing(self):
         self.polling_active = False
         self.bot_running = False
+        self.download_active_event.clear()
+        self._save_pending_queue()
         self._save_settings()
         self.destroy()
 

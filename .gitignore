@@ -1,8 +1,10 @@
-﻿# Fichiers de données locales
+# Fichiers de données locales
 history.json
 settings.json
 slideshow_history.json
 failed_history.json
+pending_queue.json
+*.part
 
 # Cache Python
 __pycache__/
@@ -15,6 +17,7 @@ dist/
 # Node.js
 node_modules/
 .npm/
+.vercel/
 
 # Environnement
 .env
